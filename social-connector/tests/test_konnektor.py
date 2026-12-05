@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.error
 import urllib.request
 from http.cookies import SimpleCookie
@@ -16,7 +17,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from konnektor import abruf, plugin_api, pruefung, werkzeuge  # noqa: E402
+from konnektor import abruf, plugin_api, pruefung, seite, werkzeuge  # noqa: E402
 from konnektor.app import App, server_erstellen  # noqa: E402
 from konnektor.config import Einstellungen  # noqa: E402
 from konnektor.sicherheit import herkunft, jetzt, passwort_hash, pkce_s256, redirect_uri_gueltig  # noqa: E402
@@ -378,6 +379,8 @@ class McpTests(Basis):
         self.assertEqual(b["platforms"][0]["reach"], 400)
         self.assertEqual(b["followers"], {"instagram": 60})
         self.assertEqual(b["top_posts"][0]["reach"], 300)
+        self.assertEqual(b["median_reach"], {"instagram": 200})
+        self.assertEqual(b["top_posts"][0]["multiple"], 1.5)
         self.assertTrue(self.tool(self.token, "get_report", {"brand_id": "b1", "from": "kaputt"})["isError"])
 
 
@@ -473,6 +476,9 @@ class VeroeffentlichenTests(Basis):
         d = self.entwurf(caption="Mega Bohnen aus Wien.")
         self.assertIn("markenstimme", [w["code"] for w in d["warnings"]])
         self.assertTrue(self.tool(self.token, "set_brand_voice", {"brand_id": "b1", "emoji": "immer"})["isError"])
+        r = self.tool(self.token, "set_brand_voice", {"brand_id": "b1", "tone_preset": "premium"})
+        self.assertEqual(r["structuredContent"]["voice"], {"tone_preset": "premium"})
+        self.assertTrue(self.tool(self.token, "set_brand_voice", {"brand_id": "b1", "tone_preset": "laut"})["isError"])
         self.assertTrue(self.tool(self.token, "set_brand_voice", {"brand_id": "b1"})["isError"])
         self.assertTrue(self.tool(self.token, "set_brand_voice", {"brand_id": "fremd", "tone": "x"})["isError"])
 
@@ -548,6 +554,109 @@ class VeroeffentlichenTests(Basis):
             self.assertTrue(r["isError"])
         finally:
             abruf._holen = original
+
+
+class ProfilTests(unittest.TestCase):
+    def test_volles_profil(self):
+        r = pruefung.profil_bewerten("Café Nord | Kaffee Wien", "Röstkaffee aus Wien für dein Frühstück.\n"
+                                     "Tisch reservieren ↓", link="https://example.com", has_profile_photo=True,
+                                     pinned_posts=3, highlights=["Angebot", "Über uns", "Bewertungen"],
+                                     posts_last_30_days=9, keywords=["kaffee"])
+        self.assertEqual(r["score"], 100)
+        self.assertEqual(r["fix_first"], [])
+
+    def test_schwaches_profil(self):
+        r = pruefung.profil_bewerten("Café Nord", "Hallo und willkommen!")
+        self.assertLess(r["score"], 40)
+        self.assertEqual(len(r["fix_first"]), 3)
+        self.assertIn("Namensfeld", " ".join(p["note"] for p in r["items"] if p["item"] == "name_field"))
+
+
+class FakeSeite(BaseHTTPRequestHandler):
+    anfragen = []
+    antwort = (200, {"warnings": [{"code": "testlauf_ok", "message": "Testlauf ok"}]})
+
+    def do_POST(self):
+        koerper = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeSeite.anfragen.append((self.path, dict(self.headers), koerper))
+        status, daten = FakeSeite.antwort
+        roh = json.dumps(daten).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(roh)))
+        self.end_headers()
+        self.wfile.write(roh)
+
+    def log_message(self, *a):
+        pass
+
+
+class HttpAdapterTests(Basis):
+    def setUp(self):
+        super().setUp()
+        self.seite_server = ThreadingHTTPServer(("127.0.0.1", 0), FakeSeite)
+        threading.Thread(target=self.seite_server.serve_forever, daemon=True).start()
+        FakeSeite.anfragen = []
+        einst = self.app.einst
+        einst.seite_url = f"http://127.0.0.1:{self.seite_server.server_address[1]}"
+        einst.seite_schluessel = "test-schluessel-123"
+        self.app.seite = seite.adapter_erstellen("http", einst)
+        self.token = self.token_holen()["access_token"]
+        self.app.db.ausfuehren("INSERT INTO abos VALUES ('u1', 'aktiv', NULL)")
+        bild = self.tool(self.token, "upload_image", {"brand_id": "b1", "filename": "a.png",
+                                                      "content_type": "image/png",
+                                                      "data_base64": base64.b64encode(PNG).decode()})
+        self.mid = bild["structuredContent"]["media_id"]
+        self.did = self.tool(self.token, "create_draft", {"brand_id": "b1", "platform": "instagram",
+                                                         "caption": "Neue Bohnen.", "media_ids": [self.mid]}
+                             )["structuredContent"]["draft_id"]
+
+    def tearDown(self):
+        self.seite_server.shutdown()
+        self.seite_server.server_close()
+        super().tearDown()
+
+    def test_vorschau_einplanen_und_medienabruf(self):
+        FakeSeite.antwort = (200, {"warnings": [{"code": "testlauf_ok", "message": "Testlauf ok"}]})
+        v = self.tool(self.token, "publish_preview", {"draft_id": self.did})["structuredContent"]
+        self.assertTrue(v["connected"])
+        self.assertIn("testlauf_ok", [w["code"] for w in v["warnings"]])
+        pfad, headers, koerper = FakeSeite.anfragen[-1]
+        self.assertEqual(pfad, "/api/konnektor/v1/vorschau")
+        self.assertEqual(headers["Authorization"], "Bearer test-schluessel-123")
+        self.assertEqual(koerper["account_email"], "a@example.com")
+        url = koerper["post"]["media"][0]["url"]
+        status, h, inhalt = self.anfrage("GET", url)
+        self.assertEqual((status, inhalt, h["Content-Type"]), (200, PNG, "image/png"))
+        status, _, _ = self.anfrage("GET", url.replace("sig=", "sig=0"))
+        self.assertEqual(status, 403)
+        FakeSeite.antwort = (200, {"external_id": "smz-42", "message": "Geplant für Montag."})
+        r = self.tool(self.token, "confirm_publish", {"draft_id": self.did,
+                                                      "confirmation_token": v["confirmation_token"]})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(r["structuredContent"]["external_id"], "smz-42")
+        pfad, headers, _ = FakeSeite.anfragen[-1]
+        self.assertEqual(pfad, "/api/konnektor/v1/einplanen")
+        self.assertEqual(headers["Idempotency-Key"], self.did)
+
+    def test_fehler_der_seite(self):
+        FakeSeite.antwort = (200, {})
+        v = self.tool(self.token, "publish_preview", {"draft_id": self.did})["structuredContent"]
+        FakeSeite.antwort = (422, {"error": "Instagram-Konto nicht verbunden"})
+        r = self.tool(self.token, "confirm_publish", {"draft_id": self.did,
+                                                      "confirmation_token": v["confirmation_token"]})
+        self.assertTrue(r["isError"])
+        self.assertIn("Instagram-Konto nicht verbunden", r["content"][0]["text"])
+        self.assertEqual(self.tool(self.token, "get_draft_status", {"draft_id": self.did})
+                         ["structuredContent"]["status"], "entwurf")
+
+    def test_konfiguration(self):
+        with self.assertRaises(ValueError):
+            seite.adapter_erstellen("http", Einstellungen(seite_url="http://example.com", seite_schluessel="x"))
+        with self.assertRaises(ValueError):
+            seite.adapter_erstellen("http", Einstellungen(seite_url="https://example.com"))
+        with self.assertRaises(ValueError):
+            seite.adapter_erstellen("gibtsnicht")
 
 
 if __name__ == "__main__":

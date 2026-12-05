@@ -123,3 +123,57 @@ def hinweise(plattform: str, text: str, tags: list[str], verbotene_woerter=()) -
         h.append({"code": "markenstimme",
                   "message": "Wörter, die die Marke nicht verwendet: " + ", ".join(treffer)})
     return h
+
+
+# --- Profilbewertung ----------------------------------------------------------
+# Eigene Checkliste (100 Punkte). Gewichtung: Was ein Fremder nach einem Reel als
+# Erstes sieht (Name, erste Bio-Zeile, angepinnte Beiträge), zählt mehr als das Foto.
+
+def profil_bewerten(name_field: str, bio: str, link=None, has_profile_photo=None, pinned_posts=None,
+                    highlights=None, posts_last_30_days=None, keywords=None) -> dict:
+    punkte = []
+
+    def wertung(code, max_p, erreicht, ok, fix):
+        punkte.append({"item": code, "points": erreicht, "max": max_p,
+                       "status": "ok" if erreicht == max_p else ("teilweise" if erreicht else "fehlt"),
+                       "note": ok if erreicht == max_p else fix})
+
+    name = name_field.strip()
+    bio = bio.strip()
+    erste = bio.split("\n", 1)[0].strip()
+    begriffe = [k.strip().lower() for k in (keywords or []) if isinstance(k, str) and k.strip()]
+    trenner = any(t in name for t in ("|", "·", "•", "-", "–", ":"))
+    im_namen = any(b in name.lower() for b in begriffe)
+    wertung("name_field", 15, 15 if (im_namen or (trenner and not begriffe)) and len(name) <= 30
+            else (7 if len(name) <= 30 and (trenner or im_namen) else 0),
+            "Name enthält, was die Marke anbietet.",
+            "Im Namensfeld (max. 30 Zeichen, wird durchsucht) neben dem Namen sagen, was ihr anbietet, z. B. "
+            "'Café Nord | Kaffee Wien'." + (" Suchbegriff: " + begriffe[0] if begriffe else ""))
+    wertung("bio_first_line", 20, 20 if 15 <= len(erste) <= 90 and not BEGRUESSUNG.match(erste)
+            else (10 if erste else 0),
+            "Erste Bio-Zeile sagt klar, was es hier gibt.",
+            "Erste Bio-Zeile: in einem kurzen Satz, was jemand hier bekommt und für wen. Keine Begrüßung.")
+    wertung("bio_length", 5, 5 if len(bio) <= 150 else 0, "Bio passt in 150 Zeichen.",
+            f"Bio hat {len(bio)} Zeichen; Instagram erlaubt 150.")
+    aufruf = any(m.search(bio) for m, _ in AUFRUFE) or re.search(r"(?i)\b(buch|bestell|reservier|termin|jetzt|hier|anmeld)|[↓👇]", bio)
+    wertung("bio_call_to_action", 10, 10 if aufruf else 0, "Bio enthält einen nächsten Schritt.",
+            "Am Ende der Bio einen nächsten Schritt nennen (z. B. 'Tisch reservieren ↓').")
+    wertung("link", 10, 10 if link else 0, "Link ist gesetzt.",
+            "Link setzen, am besten die Link-in-Bio-Seite der Marke.")
+    wertung("profile_photo", 5, 5 if has_profile_photo else 0, "Profilbild vorhanden.",
+            "Profilbild: Logo oder Gesicht, auch klein erkennbar." if has_profile_photo is not None
+            else "Unbekannt: Gibt es ein Profilbild?")
+    pin = pinned_posts if isinstance(pinned_posts, int) else 0
+    wertung("pinned_posts", 15, {3: 15, 2: 10, 1: 5}.get(pin, 0), "Drei Beiträge angepinnt.",
+            "Drei Beiträge anpinnen: wer ihr seid, euer bester Beitrag, ein Angebot.")
+    hl = [h for h in (highlights or []) if isinstance(h, str) and h.strip()]
+    wertung("highlights", 10, 10 if 3 <= len(hl) <= 7 else (5 if hl else 0), "3 bis 7 Highlights.",
+            "3 bis 7 Highlights mit klaren Titeln (z. B. Angebot, Über uns, Bewertungen).")
+    freq = posts_last_30_days if isinstance(posts_last_30_days, int) else 0
+    wertung("posting_frequency", 10, 10 if freq >= 8 else (5 if freq >= 4 else 0),
+            "Mindestens 8 Beiträge in 30 Tagen.",
+            f"{freq} Beiträge in 30 Tagen; Ziel sind etwa 2 pro Woche.")
+    gesamt = sum(p["points"] for p in punkte)
+    offen = sorted((p for p in punkte if p["points"] < p["max"]), key=lambda p: p["points"] - p["max"])
+    return {"score": gesamt, "max": 100, "items": punkte,
+            "fix_first": [p["note"] for p in offen[:3]]}

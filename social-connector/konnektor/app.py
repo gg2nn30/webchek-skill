@@ -11,8 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import mcp, plugin_api, web
 from .config import Einstellungen
 from .db import Datenbank
-from .seite import adapter_erstellen
-from .sicherheit import Ratenbegrenzer, jetzt, sha256
+from .seite import adapter_erstellen, medien_signatur
+from .sicherheit import Ratenbegrenzer, gleich, jetzt, sha256
 from .werkzeuge import medientyp_pruefen
 
 log = logging.getLogger("konnektor")
@@ -23,7 +23,7 @@ class App:
         self.einst = einst
         self.db = Datenbank(einst.db_pfad)
         self.begrenzer = Ratenbegrenzer(einst.limits)
-        self.seite = adapter_erstellen(einst.seite_adapter)
+        self.seite = adapter_erstellen(einst.seite_adapter, einst)
         os.makedirs(einst.medien_pfad, exist_ok=True)
         self.routen = {
             ("GET", "/gesundheit"): lambda app, a: web.json_antwort({"ok": True}),
@@ -91,9 +91,26 @@ class App:
                            (anfrage.laenge, m["id"]))
         return web.json_antwort({"media_id": m["id"], "status": "bereit", "size": anfrage.laenge})
 
+    def medium_ausliefern(self, anfrage, media_id: str):
+        """Signierter Abruf eines Mediums durch die Social-Media-Zentrale (nur HttpAdapter)."""
+        schluessel = self.einst.seite_schluessel
+        ablauf, sig = anfrage.query.get("ablauf", ""), anfrage.query.get("sig", "")
+        if (not schluessel or not ablauf.isdigit() or int(ablauf) < jetzt()
+                or not gleich(sig, medien_signatur(schluessel, media_id, int(ablauf)))):
+            return web.json_antwort({"error": "Link ungültig oder abgelaufen."}, 403)
+        m = self.db.eins("SELECT pfad, content_type FROM medien WHERE id = ? AND status = 'bereit'", (media_id,))
+        if not m or not m["pfad"] or not os.path.exists(m["pfad"]):
+            return web.json_antwort({"error": "Nicht gefunden"}, 404)
+        with open(m["pfad"], "rb") as f:
+            a = web.Antwort(200, f.read())
+        return (a.header("Content-Type", m["content_type"]).header("Cache-Control", "no-store")
+                .header("X-Content-Type-Options", "nosniff"))
+
     def bearbeiten(self, anfrage) -> web.Antwort:
         if anfrage.methode == "PUT" and anfrage.pfad.startswith("/hochladen/"):
             return self.hochladen(anfrage, anfrage.pfad[len("/hochladen/"):])
+        if anfrage.methode == "GET" and anfrage.pfad.startswith("/medien/"):
+            return self.medium_ausliefern(anfrage, anfrage.pfad[len("/medien/"):])
         handler = self.routen.get((anfrage.methode, anfrage.pfad))
         if not handler:
             if any(p == anfrage.pfad for _, p in self.routen):

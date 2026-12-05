@@ -30,7 +30,9 @@ In Claude: *Einstellungen → Konnektoren → Eigenen Konnektor hinzufügen* mit
 | `KONNEKTOR_CLIENT_TTL` | `86400` | Clients ohne Token werden danach gelöscht |
 | `KONNEKTOR_MAX_VIDEO` | `314572800` | Max. Videogröße beim Upload-Link (Bytes) |
 | `KONNEKTOR_PROXY_VERTRAUEN` | aus | `1`: Client-IP aus `X-Forwarded-For` (nur hinter eigenem Reverse-Proxy) |
-| `KONNEKTOR_SEITE` | `lokal` | Adapter zur Social-Media-Zentrale; `lokal` merkt nur vor (siehe unten) |
+| `KONNEKTOR_SEITE` | `lokal` | Adapter zur Social-Media-Zentrale: `lokal` merkt nur vor, `http` nutzt die vorgeschlagene API (siehe unten) |
+| `KONNEKTOR_SEITE_URL` | – | Basis-URL der Social-Media-Zentrale (nur `https`, für Tests `http://127.0.0.1`) |
+| `KONNEKTOR_SEITE_SCHLUESSEL` | – | Gemeinsamer Schlüssel für die API und die signierten Medien-Links; nur als Umgebungsvariable |
 | `KONNEKTOR_BILD_HOSTS` | `canva.com` | Hosts (inkl. Subdomains), von denen `upload_image` per `source_url` lädt; leer = keine |
 
 ## Verwaltung
@@ -64,7 +66,14 @@ CSV-Spalten für den Statistik-Import: `plattform,datum,beitrag,impressionen,rei
 
 `list_brands`, `get_brand_voice`, `set_brand_voice`, `upload_image`, `upload_video`,
 `get_media_status`, `create_draft`, `get_draft_status`, `list_drafts`, `update_draft`,
-`delete_draft`, `list_hashtag_sets`, `get_report`, `publish_preview`, `confirm_publish`.
+`delete_draft`, `list_hashtag_sets`, `get_report`, `score_profile`, `publish_preview`, `confirm_publish`.
+
+`get_report` liefert zusätzlich die Median-Reichweite je Plattform und bei den
+Top-Beiträgen `multiple` (Reichweite geteilt durch den Median; 3.0 heißt dreimal
+so viel wie ein typischer Beitrag). `score_profile` bewertet ein Instagram-Profil
+nach einer festen Checkliste (Namensfeld, erste Bio-Zeile, Länge, nächster Schritt,
+Link, Foto, angepinnte Beiträge, Highlights, Häufigkeit; zusammen 100 Punkte) und
+nennt die drei wichtigsten Verbesserungen. Es speichert nichts.
 
 Uploads: Bilder bis 20 MB direkt als `data_base64`, per `source_url` von einem
 freigegebenen Host (z. B. Canva-Export) oder, wie Videos, über eine einmalige
@@ -95,7 +104,8 @@ Instagram es seit dem 18.12.2025 vorgibt. Mehr wird abgelehnt.
 
 `set_brand_voice` bzw. `verwaltung.py markenstimme` speichert je Marke:
 `description`, `audience`, `tone`, `language`, `words_use`, `words_avoid`,
-`emoji` (`nie`/`selten`/`frei`) und bis zu 5 `examples`. `get_brand_voice` liest sie;
+`emoji` (`nie`/`selten`/`frei`), `tone_preset` (`sachlich`/`premium`/`verspielt`/
+`trocken`/`frech`) und bis zu 5 `examples`. `get_brand_voice` liest sie;
 das Modell soll sie vor jedem Entwurf lesen.
 
 ### Veröffentlichen (Vorschau und Bestätigung)
@@ -111,8 +121,25 @@ das Modell soll sie vor jedem Entwurf lesen.
 Die Übergabe läuft über einen Adapter (`konnektor/seite.py`). **Die API der
 Social-Media-Zentrale ist noch nicht angebunden.** Der Standardadapter `lokal`
 merkt den Beitrag nur im Konnektor als geplant vor und meldet das in der
-Vorschau und in der Antwort: Es wird nichts veröffentlicht. Ein späterer
-HTTP-Adapter implementiert `vorschau(beitrag)` und `einplanen(beitrag)`.
+Vorschau und in der Antwort: Es wird nichts veröffentlicht.
+
+**Vorschlag (noch nicht von der Seite umgesetzt):** Der Adapter `http` erwartet bei
+der Social-Media-Zentrale zwei Endpunkte:
+
+| Endpunkt | Antwort |
+| --- | --- |
+| `POST /api/konnektor/v1/vorschau` | `{"warnings": [{"code", "message"}]}` (Testlauf, ändert nichts) |
+| `POST /api/konnektor/v1/einplanen` | `{"external_id", "message"}`; Header `Idempotency-Key: <draft_id>` |
+
+Beide mit `Authorization: Bearer <KONNEKTOR_SEITE_SCHLUESSEL>` und dem Körper
+`{"account_email": "...", "post": {draft_id, brand_id, brand_name, platform, format,
+caption, hashtags, scheduled_at, media: [{media_id, kind, filename, content_type, url}]}}`.
+Die Seite holt jede Datei über `url` ab: `GET /medien/<media_id>?ablauf=…&sig=…`
+beim Konnektor, HMAC-SHA256 mit demselben Schlüssel, 1 Stunde gültig.
+Fehler gibt die Seite als HTTP-Status ≥ 400 mit `{"error": "…"}` zurück; der
+Konnektor reicht den Text an das Modell weiter und lässt den Entwurf unverändert.
+Weiterleitungen werden nicht verfolgt. Offen: wie Konten der Seite und des
+Konnektors zusammenhängen (derzeit über die E-Mail-Adresse).
 
 ## Verhalten und Grenzen
 
