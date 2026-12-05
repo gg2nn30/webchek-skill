@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from konnektor import plugin_api  # noqa: E402
+from konnektor import abruf, plugin_api, pruefung, werkzeuge  # noqa: E402
 from konnektor.app import App, server_erstellen  # noqa: E402
 from konnektor.config import Einstellungen  # noqa: E402
 from konnektor.sicherheit import herkunft, jetzt, passwort_hash, pkce_s256, redirect_uri_gueltig  # noqa: E402
@@ -276,7 +276,8 @@ class McpTests(Basis):
         namen = {t["name"] for t in json.loads(k)["result"]["tools"]}
         self.assertTrue({"list_brands", "upload_image", "upload_video", "create_draft", "get_draft_status",
                          "list_drafts", "update_draft", "delete_draft", "list_hashtag_sets", "get_report"} <= namen)
-        self.assertFalse(any("publish" in n for n in namen))
+        # Kein direktes Veröffentlichen: nur Vorschau und Bestätigung mit Token.
+        self.assertEqual({n for n in namen if "publish" in n}, {"publish_preview", "confirm_publish"})
 
     def test_batch(self):
         status, _, k = self.rpc(self.token, [{"jsonrpc": "2.0", "id": 1, "method": "ping"},
@@ -378,6 +379,175 @@ class McpTests(Basis):
         self.assertEqual(b["followers"], {"instagram": 60})
         self.assertEqual(b["top_posts"][0]["reach"], 300)
         self.assertTrue(self.tool(self.token, "get_report", {"brand_id": "b1", "from": "kaputt"})["isError"])
+
+
+class PruefungTests(unittest.TestCase):
+    def test_unsichtbare_zeichen(self):
+        text, n = pruefung.bereinigen("Hal\u200blo\ufeff Welt\u00ad")
+        self.assertEqual((text, n), ("Hallo Welt", 3))
+        familie = "\U0001F468\u200d\U0001F469"  # Emoji-Folge bleibt erhalten
+        self.assertEqual(pruefung.bereinigen(familie), (familie, 0))
+
+    def test_hinweise(self):
+        codes = lambda h: {x["code"] for x in h}  # noqa: E731
+        lang = "Hallo zusammen, " + "a" * 130
+        h = pruefung.hinweise("instagram", lang + "\nKommentiere SOMMER und speichere den Beitrag.", ["fyp"],
+                              ["mega"])
+        self.assertEqual(codes(h), {"anfang_abgeschnitten", "begruessung_am_anfang", "fuell_hashtags",
+                                    "mehrere_aufrufe"})
+        h = pruefung.hinweise("instagram", "#neu Das ist mega gut", [], ["mega"])
+        self.assertEqual(codes(h), {"hashtag_am_anfang", "markenstimme"})
+        self.assertEqual(pruefung.hinweise("instagram", "Neuer Röstkaffee ab heute.", ["kaffee"]), [])
+        self.assertTrue(pruefung.sichtbarer_anfang("x" * 200).endswith("…"))
+
+    def test_hashtags_text_und_liste(self):
+        self.assertEqual(pruefung.alle_hashtags("Neu #Kaffee und #wien", ["kaffee", "Sommer"]),
+                         ["Kaffee", "wien", "Sommer"])
+
+
+class AbrufTests(unittest.TestCase):
+    def test_url_pruefen(self):
+        hosts = ("canva.com",)
+        self.assertEqual(abruf.url_pruefen("https://export-download.canva.com/a/b.png?x=1", hosts),
+                         ("export-download.canva.com", "/a/b.png?x=1"))
+        for schlecht in ("http://export-download.canva.com/a.png", "https://evilcanva.com/a.png",
+                         "https://canva.com.evil.example/a.png", "https://user@canva.com/a.png",
+                         "https://canva.com:8443/a.png", "https://canva.com/a b.png", "file:///etc/passwd"):
+            with self.assertRaises(abruf.AbrufFehler, msg=schlecht):
+                abruf.url_pruefen(schlecht, hosts)
+        with self.assertRaises(abruf.AbrufFehler):
+            abruf.url_pruefen("https://canva.com/a.png", ())
+
+    def test_private_adresse_abgelehnt(self):
+        original = abruf.socket.getaddrinfo
+        abruf.socket.getaddrinfo = lambda *a, **k: [(2, 1, 6, "", ("10.0.0.5", 443))]
+        try:
+            with self.assertRaises(abruf.AbrufFehler):
+                abruf.oeffentliche_adresse("intern.canva.com")
+        finally:
+            abruf.socket.getaddrinfo = original
+
+
+class VeroeffentlichenTests(Basis):
+    def setUp(self):
+        super().setUp()
+        self.token = self.token_holen()["access_token"]
+        self.app.db.ausfuehren("INSERT INTO abos VALUES ('u1', 'aktiv', NULL)")
+        bild = self.tool(self.token, "upload_image", {"brand_id": "b1", "filename": "a.png",
+                                                      "content_type": "image/png",
+                                                      "data_base64": base64.b64encode(PNG).decode()})
+        self.mid = bild["structuredContent"]["media_id"]
+
+    def entwurf(self, **extra):
+        args = dict({"brand_id": "b1", "platform": "instagram", "caption": "Neue Bohnen\u200b aus Wien.",
+                     "media_ids": [self.mid]}, **extra)
+        r = self.tool(self.token, "create_draft", args)
+        self.assertFalse(r["isError"], r)
+        return r["structuredContent"]
+
+    def test_entwurf_bereinigt_und_hinweise(self):
+        d = self.entwurf(hashtags=["fyp"])
+        self.assertEqual(d["caption"], "Neue Bohnen aus Wien.")
+        codes = [w["code"] for w in d["warnings"]]
+        self.assertEqual(codes[0], "unsichtbare_zeichen")
+        self.assertIn("fuell_hashtags", codes)
+        self.assertEqual(d["visible_start"], "Neue Bohnen aus Wien.")
+
+    def test_instagram_hoechstens_fuenf_hashtags(self):
+        r = self.tool(self.token, "create_draft", {"brand_id": "b1", "platform": "instagram",
+                                                   "caption": "Neu #eins #zwei", "media_ids": [self.mid],
+                                                   "hashtags": ["drei", "vier", "fuenf", "sechs"]})
+        self.assertTrue(r["isError"])
+        self.assertIn("max. 5", r["content"][0]["text"])
+        d = self.entwurf(hashtags=["eins", "zwei", "drei", "vier", "fuenf"])
+        self.assertEqual(len(d["hashtags"]), 5)
+
+    def test_markenstimme(self):
+        r = self.tool(self.token, "get_brand_voice", {"brand_id": "b1"})["structuredContent"]
+        self.assertIsNone(r["voice"])
+        r = self.tool(self.token, "set_brand_voice", {"brand_id": "b1", "tone": "ruhig, trocken",
+                                                      "words_avoid": ["mega"], "emoji": "selten"})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(self.tool(self.token, "get_brand_voice", {"brand_id": "b1"})["structuredContent"]
+                         ["voice"]["words_avoid"], ["mega"])
+        d = self.entwurf(caption="Mega Bohnen aus Wien.")
+        self.assertIn("markenstimme", [w["code"] for w in d["warnings"]])
+        self.assertTrue(self.tool(self.token, "set_brand_voice", {"brand_id": "b1", "emoji": "immer"})["isError"])
+        self.assertTrue(self.tool(self.token, "set_brand_voice", {"brand_id": "b1"})["isError"])
+        self.assertTrue(self.tool(self.token, "set_brand_voice", {"brand_id": "fremd", "tone": "x"})["isError"])
+
+    def test_vorschau_und_bestaetigung(self):
+        d = self.entwurf()
+        did = d["draft_id"]
+        self.assertTrue(self.tool(self.token, "confirm_publish",
+                                  {"draft_id": did, "confirmation_token": "geraten"})["isError"])
+        v = self.tool(self.token, "publish_preview", {"draft_id": did})["structuredContent"]
+        self.assertEqual(v["preview"]["caption"], "Neue Bohnen aus Wien.")
+        self.assertEqual(v["preview"]["brand_name"], "Café Nord")
+        self.assertEqual(v["preview"]["publish_time"], "sofort nach Bestätigung")
+        self.assertFalse(v["connected"])
+        self.assertIn("nicht_angebunden", [w["code"] for w in v["warnings"]])
+        self.assertEqual(self.tool(self.token, "get_draft_status", {"draft_id": did})
+                         ["structuredContent"]["status"], "entwurf")  # Vorschau ändert nichts
+        r = self.tool(self.token, "confirm_publish", {"draft_id": did, "confirmation_token": v["confirmation_token"]})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(r["structuredContent"]["status"], "geplant")
+        self.assertIn("nicht angebunden", r["structuredContent"]["message"])
+        self.assertEqual(self.app.db.eins("SELECT adapter FROM uebergaben WHERE entwurf_id = ?", (did,))["adapter"],
+                         "lokal")
+        # Token wirkt nur einmal, geplante Entwürfe sind gesperrt.
+        self.assertTrue(self.tool(self.token, "confirm_publish",
+                                  {"draft_id": did, "confirmation_token": v["confirmation_token"]})["isError"])
+        self.assertTrue(self.tool(self.token, "publish_preview", {"draft_id": did})["isError"])
+
+    def test_aenderung_nach_vorschau_braucht_neue_vorschau(self):
+        did = self.entwurf()["draft_id"]
+        v = self.tool(self.token, "publish_preview", {"draft_id": did})["structuredContent"]
+        self.tool(self.token, "update_draft", {"draft_id": did, "caption": "Anderer Text."})
+        r = self.tool(self.token, "confirm_publish", {"draft_id": did, "confirmation_token": v["confirmation_token"]})
+        self.assertTrue(r["isError"])
+        # Inhalt direkt in der Datenbank geändert: Hash passt nicht mehr.
+        v = self.tool(self.token, "publish_preview", {"draft_id": did})["structuredContent"]
+        self.app.db.ausfuehren("UPDATE entwuerfe SET text = 'manipuliert' WHERE id = ?", (did,))
+        r = self.tool(self.token, "confirm_publish", {"draft_id": did, "confirmation_token": v["confirmation_token"]})
+        self.assertIn("geändert", r["content"][0]["text"])
+
+    def test_abgelaufene_vorschau_und_vergangener_zeitpunkt(self):
+        did = self.entwurf()["draft_id"]
+        v = self.tool(self.token, "publish_preview", {"draft_id": did})["structuredContent"]
+        self.app.db.ausfuehren("UPDATE vorschauen SET ablauf = 1")
+        r = self.tool(self.token, "confirm_publish", {"draft_id": did, "confirmation_token": v["confirmation_token"]})
+        self.assertIn("abgelaufen", r["content"][0]["text"])
+        did2 = self.entwurf(scheduled_at="2020-01-01T10:00:00+00:00")["draft_id"]
+        self.assertIn("Vergangenheit", self.tool(self.token, "publish_preview", {"draft_id": did2})
+                      ["content"][0]["text"])
+
+    def test_fremder_nutzer_kann_nicht_bestaetigen(self):
+        did = self.entwurf()["draft_id"]
+        v = self.tool(self.token, "publish_preview", {"draft_id": did})["structuredContent"]
+        fremd = werkzeuge.Werkzeuge(self.app, "u2")
+        with self.assertRaises(werkzeuge.WerkzeugFehler):
+            fremd.aufrufen("confirm_publish", {"draft_id": did, "confirmation_token": v["confirmation_token"]})
+
+    def test_bild_von_url(self):
+        original = abruf._holen
+        abruf._holen = lambda host, pfad, max_bytes: PNG
+        try:
+            r = self.tool(self.token, "upload_image", {"brand_id": "b1", "filename": "design.png",
+                                                       "content_type": "image/png",
+                                                       "source_url": "https://export-download.canva.com/x.png"})
+            self.assertEqual(r["structuredContent"]["status"], "bereit", r)
+            r = self.tool(self.token, "upload_image", {"brand_id": "b1", "filename": "d.png",
+                                                       "content_type": "image/png",
+                                                       "source_url": "https://evil.example/x.png"})
+            self.assertIn("nicht freigegeben", r["content"][0]["text"])
+            abruf._holen = lambda host, pfad, max_bytes: b"<html>kein Bild</html>"
+            r = self.tool(self.token, "upload_image", {"brand_id": "b1", "filename": "d.png",
+                                                       "content_type": "image/png",
+                                                       "source_url": "https://www.canva.com/x.png"})
+            self.assertTrue(r["isError"])
+        finally:
+            abruf._holen = original
 
 
 if __name__ == "__main__":

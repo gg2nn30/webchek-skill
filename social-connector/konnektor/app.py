@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import mcp, plugin_api, web
 from .config import Einstellungen
 from .db import Datenbank
+from .seite import adapter_erstellen
 from .sicherheit import Ratenbegrenzer, jetzt, sha256
 from .werkzeuge import medientyp_pruefen
 
@@ -22,6 +23,7 @@ class App:
         self.einst = einst
         self.db = Datenbank(einst.db_pfad)
         self.begrenzer = Ratenbegrenzer(einst.limits)
+        self.seite = adapter_erstellen(einst.seite_adapter)
         os.makedirs(einst.medien_pfad, exist_ok=True)
         self.routen = {
             ("GET", "/gesundheit"): lambda app, a: web.json_antwort({"ok": True}),
@@ -48,6 +50,7 @@ class App:
             if m["pfad"] and os.path.exists(m["pfad"]):
                 os.remove(m["pfad"])
             self.db.ausfuehren("DELETE FROM medien WHERE id = ?", (m["id"],))
+        self.db.ausfuehren("DELETE FROM vorschauen WHERE ablauf < ?", (jetzt(),))
 
     def hochladen(self, anfrage, token: str):
         if not self.begrenzer.erlaubt("hochladen", anfrage.client_ip):
