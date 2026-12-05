@@ -2,3 +2,6 @@ node_modules/
 artifacts/
 .cache/
 *.log
+__pycache__/
+social-connector/konnektor.sqlite3*
+social-connector/medien/
