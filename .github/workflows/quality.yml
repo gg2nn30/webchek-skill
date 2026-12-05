@@ -17,6 +17,8 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci --ignore-scripts
+      - name: Social-Konnektor tests (Python standard library)
+        run: python3 -m unittest discover -s social-connector/tests -v
       - name: Select system Chrome
         run: |
           browser_path="$(command -v google-chrome)"
