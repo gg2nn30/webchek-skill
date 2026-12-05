@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass, field
 
 STANDARD_REDIRECT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com", "localhost", "127.0.0.1")
+STANDARD_BILD_HOSTS = ("canva.com",)
 
 
 def _zahl(name: str, standard: int) -> int:
@@ -30,6 +31,11 @@ class Einstellungen:
     sitzung_ttl: int = 12 * 3600
     upload_ttl: int = 3600
     proxy_vertrauen: bool = False
+    seite_adapter: str = "lokal"
+    seite_url: str = ""
+    seite_schluessel: str = field(default="", repr=False)
+    bild_hosts: tuple = STANDARD_BILD_HOSTS
+    vorschau_ttl: int = 30 * 60
     # Grenzwerte für die Ratenbegrenzung: (Anzahl, Sekunden)
     limits: dict = field(default_factory=lambda: {
         "register": (10, 3600),
@@ -46,6 +52,7 @@ class Einstellungen:
     @classmethod
     def aus_umgebung(cls) -> "Einstellungen":
         hosts = os.environ.get("KONNEKTOR_REDIRECT_HOSTS")
+        bild_hosts = os.environ.get("KONNEKTOR_BILD_HOSTS")
         return cls(
             basis_url=os.environ.get("KONNEKTOR_BASIS_URL", cls.basis_url).rstrip("/"),
             db_pfad=os.environ.get("KONNEKTOR_DB", cls.db_pfad),
@@ -56,4 +63,9 @@ class Einstellungen:
             client_ttl=_zahl("KONNEKTOR_CLIENT_TTL", cls.client_ttl),
             max_video=_zahl("KONNEKTOR_MAX_VIDEO", cls.max_video),
             proxy_vertrauen=os.environ.get("KONNEKTOR_PROXY_VERTRAUEN") == "1",
+            seite_adapter=os.environ.get("KONNEKTOR_SEITE", cls.seite_adapter),
+            seite_url=os.environ.get("KONNEKTOR_SEITE_URL", ""),
+            seite_schluessel=os.environ.get("KONNEKTOR_SEITE_SCHLUESSEL", ""),
+            bild_hosts=tuple(h.strip().lower() for h in bild_hosts.split(",") if h.strip())
+            if bild_hosts is not None else STANDARD_BILD_HOSTS,
         )

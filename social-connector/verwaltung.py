@@ -7,6 +7,7 @@ Beispiele:
   python3 verwaltung.py marke-anlegen kunde@example.com "Café Nord" instagram,tiktok
   python3 verwaltung.py hashtag-set kunde@example.com <marke_id> "Sommer" sommer kaffee
   python3 verwaltung.py statistik-import kunde@example.com <marke_id> daten.csv
+  python3 verwaltung.py markenstimme kunde@example.com <marke_id> stimme.json
   python3 verwaltung.py entwurf-status <entwurf_id> freigegeben
 """
 
@@ -51,6 +52,9 @@ def main(argv=None):
     s = sub.add_parser("hashtag-set"); s.add_argument("email"); s.add_argument("marke_id"); s.add_argument("name")
     s.add_argument("tags", nargs="+")
     s = sub.add_parser("statistik-import"); s.add_argument("email"); s.add_argument("marke_id"); s.add_argument("csv")
+    s = sub.add_parser("markenstimme"); s.add_argument("email"); s.add_argument("marke_id")
+    s.add_argument("json", help="JSON-Datei mit description, audience, tone, language, words_use, "
+                                "words_avoid, emoji, examples")
     s = sub.add_parser("entwurf-status"); s.add_argument("entwurf_id"); s.add_argument("status", choices=STATUS)
     a = p.parse_args(argv)
     db = Datenbank(Einstellungen.aus_umgebung().db_pfad)
@@ -103,6 +107,23 @@ def main(argv=None):
                     (nid, a.marke_id, zeile["plattform"], zeile["datum"], zeile.get("beitrag") or None, *werte, follower))
                 anzahl += 1
         print(f"{anzahl} Zeilen importiert")
+    elif a.befehl == "markenstimme":
+        nid = nutzer_id(db, a.email)
+        marke_pruefen(db, nid, a.marke_id)
+        with open(a.json, encoding="utf-8") as f:
+            felder = json.load(f)
+        if not isinstance(felder, dict):
+            sys.exit("Die JSON-Datei muss ein Objekt enthalten.")
+
+        class _App:  # Werkzeuge brauchen nur db
+            pass
+        app = _App()
+        app.db = db
+        try:
+            ergebnis = Werkzeuge(app, nid).aufrufen("set_brand_voice", dict(felder, brand_id=a.marke_id))
+        except WerkzeugFehler as f:
+            sys.exit(str(f))
+        print(json.dumps(ergebnis["voice"], ensure_ascii=False))
     elif a.befehl == "entwurf-status":
         cur = db.ausfuehren("UPDATE entwuerfe SET status = ?, geaendert = ? WHERE id = ?", (a.status, jetzt(), a.entwurf_id))
         print("ok" if cur.rowcount else "Entwurf nicht gefunden")

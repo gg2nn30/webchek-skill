@@ -107,6 +107,26 @@ CREATE TABLE IF NOT EXISTS statistiken (
     saves INTEGER NOT NULL DEFAULT 0,
     follower INTEGER
 );
+CREATE TABLE IF NOT EXISTS markenstimmen (
+    marke_id TEXT PRIMARY KEY REFERENCES marken(id) ON DELETE CASCADE,
+    nutzer_id TEXT NOT NULL REFERENCES nutzer(id) ON DELETE CASCADE,
+    daten TEXT NOT NULL,
+    geaendert INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vorschauen (
+    token_hash TEXT PRIMARY KEY,
+    entwurf_id TEXT NOT NULL REFERENCES entwuerfe(id) ON DELETE CASCADE,
+    nutzer_id TEXT NOT NULL REFERENCES nutzer(id) ON DELETE CASCADE,
+    inhalt_hash TEXT NOT NULL,
+    ablauf INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS uebergaben (
+    entwurf_id TEXT PRIMARY KEY REFERENCES entwuerfe(id) ON DELETE CASCADE,
+    nutzer_id TEXT NOT NULL REFERENCES nutzer(id) ON DELETE CASCADE,
+    adapter TEXT NOT NULL,
+    extern_id TEXT,
+    bestaetigt INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_entwuerfe_nutzer ON entwuerfe(nutzer_id, marke_id, status);
 CREATE INDEX IF NOT EXISTS idx_statistiken ON statistiken(nutzer_id, marke_id, datum);
 """

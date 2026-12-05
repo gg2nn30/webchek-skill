@@ -9,7 +9,7 @@ from .plugin_api import access_token_pruefen
 from .werkzeuge import DEFINITIONEN, WerkzeugFehler, Werkzeuge
 
 PROTOKOLLE = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "social-konnektor", "version": "0.1.0"}
+SERVER_INFO = {"name": "social-konnektor", "version": "0.2.0"}
 MAX_KOERPER = 30 * 1024 * 1024  # 20 MB base64-Bild + Overhead
 MAX_BATCH = 20
 
@@ -74,8 +74,9 @@ def verarbeiten(app, token, n):
             "protocolVersion": gewuenscht if gewuenscht in PROTOKOLLE else PROTOKOLLE[0],
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": SERVER_INFO,
-            "instructions": "Erstelle Social-Media-Entwürfe. Veröffentlichen ist nicht möglich; "
-                            "der Nutzer gibt Entwürfe selbst frei.",
+            "instructions": "Erstelle Social-Media-Entwürfe in der Stimme der Marke (get_brand_voice). "
+                            "Veröffentlichen nur in zwei Schritten: publish_preview zeigen, dann "
+                            "confirm_publish erst nach ausdrücklichem Ja des Nutzers im Chat.",
         })
     if methode == "ping":
         return _ergebnis(id_, {})
